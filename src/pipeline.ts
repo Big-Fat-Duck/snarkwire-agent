@@ -1,12 +1,25 @@
 import path from "node:path";
-import type { AgentResult, AgentRunOptions, GeneratedImageAsset } from "./types.js";
-import { getRuntimeConfig } from "./config.js";
+import { getRuntimeConfig, type RuntimeConfig } from "./config.js";
 import { analyzeArticle, distillRedditPatterns, generateOriginalComments, planReactionImage } from "./lib/agent.js";
 import { fetchArticlePayload } from "./lib/article.js";
 import { tryGenerateImage } from "./lib/openai.js";
 import { fetchRedditReferences } from "./lib/reddit.js";
 import { attemptReply } from "./lib/reply.js";
-import { buildFallbackQueries, ensureDir, slugify, timestampTag, unique, writeJson, writeText } from "./lib/utils.js";
+import type { AgentResult, AgentRunOptions, GeneratedImageAsset } from "./types.js";
+import {
+  buildFallbackQueries,
+  ensureDir,
+  normalizeRedditQuery,
+  slugify,
+  timestampTag,
+  unique,
+  writeJson,
+  writeText
+} from "./lib/utils.js";
+
+const RESULT_FILE = "result.json";
+const REPLY_KIT_FILE = "reply-kit.md";
+const activeImageJobs = new Map<string, Promise<void>>();
 
 function buildReplyKit(result: AgentResult): string {
   const lines = [
@@ -50,7 +63,19 @@ function buildReplyKit(result: AgentResult): string {
   return lines.join("\n");
 }
 
-export async function runAgent(url: string, options: AgentRunOptions = {}): Promise<AgentResult> {
+async function persistResult(result: AgentResult): Promise<void> {
+  await writeJson(path.join(result.runDir, RESULT_FILE), result);
+  await writeText(path.join(result.runDir, REPLY_KIT_FILE), buildReplyKit(result));
+}
+
+async function buildTextFirstResult(
+  url: string,
+  options: AgentRunOptions = {}
+): Promise<{
+  config: RuntimeConfig;
+  language: string;
+  result: AgentResult;
+}> {
   const config = getRuntimeConfig();
   const language = options.language?.trim() || config.outputLanguage;
   const provisionalSlug = slugify(new URL(url).hostname) || "news";
@@ -61,6 +86,7 @@ export async function runAgent(url: string, options: AgentRunOptions = {}): Prom
   await ensureDir(runDir);
 
   const article = await fetchArticlePayload({
+    config,
     url,
     runDir,
     runId,
@@ -74,9 +100,9 @@ export async function runAgent(url: string, options: AgentRunOptions = {}): Prom
   });
 
   const redditQueries = unique([
-    ...insight.redditSearchAngles,
+    ...insight.redditSearchAngles.map((item) => normalizeRedditQuery(item)).filter(Boolean),
     ...buildFallbackQueries(article.title, insight.summary)
-  ]).slice(0, 5);
+  ]).slice(0, 8);
 
   const redditReferences = await fetchRedditReferences({
     article,
@@ -101,32 +127,6 @@ export async function runAgent(url: string, options: AgentRunOptions = {}): Prom
     language
   });
 
-  let imagePlan = undefined;
-  let generatedImage: GeneratedImageAsset | undefined;
-  if (options.generateImage ?? true) {
-    imagePlan = await planReactionImage({
-      config,
-      article,
-      comment: comments[0],
-      language
-    });
-
-    const imagePath = path.join(runDir, "reaction-image.png");
-    const imageResult = await tryGenerateImage({
-      config,
-      prompt: imagePlan.prompt,
-      outputPath: imagePath
-    });
-
-    generatedImage = {
-      prompt: imagePlan.prompt,
-      localPath: imageResult.localPath,
-      previewPath: imageResult.localPath ? `${runWebPath}reaction-image.png` : undefined,
-      remoteUrl: imageResult.remoteUrl,
-      error: imageResult.error
-    };
-  }
-
   const replyAttempt =
     options.autoReply && comments[0]
       ? await attemptReply({
@@ -139,11 +139,13 @@ export async function runAgent(url: string, options: AgentRunOptions = {}): Prom
         })
       : undefined;
 
+  const imageRequested = options.generateImage ?? true;
+  const now = new Date().toISOString();
   const result: AgentResult = {
     runId,
     runDir,
     runWebPath,
-    createdAt: new Date().toISOString(),
+    createdAt: now,
     language,
     article,
     insight,
@@ -151,13 +153,140 @@ export async function runAgent(url: string, options: AgentRunOptions = {}): Prom
     redditReferences,
     patternSummary,
     comments,
-    imagePlan,
-    generatedImage,
+    imageJob: imageRequested
+      ? {
+          requested: true,
+          state: "pending",
+          message: "Matching image is queued in the background.",
+          startedAt: now
+        }
+      : {
+          requested: false,
+          state: "skipped",
+          message: "Matching image was not requested."
+        },
     replyAttempt
   };
 
-  await writeJson(path.join(runDir, "result.json"), result);
-  await writeText(path.join(runDir, "reply-kit.md"), buildReplyKit(result));
+  await persistResult(result);
 
-  return result;
+  return {
+    config,
+    language,
+    result
+  };
+}
+
+async function runImagePhase(params: {
+  config: RuntimeConfig;
+  language: string;
+  result: AgentResult;
+}): Promise<void> {
+  const { config, language, result } = params;
+
+  if (!result.imageJob?.requested) {
+    result.imageJob = {
+      requested: false,
+      state: "skipped",
+      message: "Matching image was not requested."
+    };
+    await persistResult(result);
+    return;
+  }
+
+  const bestComment = result.comments[0];
+  if (!bestComment) {
+    result.imageJob = {
+      requested: true,
+      state: "error",
+      message: "No generated comment was available to turn into an image.",
+      startedAt: result.imageJob.startedAt,
+      completedAt: new Date().toISOString()
+    };
+    await persistResult(result);
+    return;
+  }
+
+  try {
+    const imagePlan = await planReactionImage({
+      config,
+      article: result.article,
+      comment: bestComment,
+      language
+    });
+    result.imagePlan = imagePlan;
+
+    const imagePath = path.join(result.runDir, "reaction-image.png");
+    const imageResult = await tryGenerateImage({
+      config,
+      prompt: imagePlan.prompt,
+      outputPath: imagePath
+    });
+
+    const generatedImage: GeneratedImageAsset = {
+      prompt: imagePlan.prompt,
+      localPath: imageResult.localPath,
+      previewPath: imageResult.localPath ? `${result.runWebPath}reaction-image.png` : undefined,
+      remoteUrl: imageResult.remoteUrl,
+      error: imageResult.error
+    };
+
+    result.generatedImage = generatedImage;
+    result.imageJob = {
+      requested: true,
+      state: imageResult.localPath || imageResult.remoteUrl ? "ready" : "error",
+      message:
+        imageResult.error ||
+        (imageResult.localPath || imageResult.remoteUrl
+          ? "Matching image is ready."
+          : "Image generation finished without an asset."),
+      startedAt: result.imageJob.startedAt,
+      completedAt: new Date().toISOString()
+    };
+  } catch (error) {
+    result.imageJob = {
+      requested: true,
+      state: "error",
+      message: error instanceof Error ? error.message : "Unknown image generation error.",
+      startedAt: result.imageJob.startedAt,
+      completedAt: new Date().toISOString()
+    };
+  }
+
+  await persistResult(result);
+}
+
+function queueImagePhase(params: {
+  config: RuntimeConfig;
+  language: string;
+  result: AgentResult;
+}): void {
+  if (activeImageJobs.has(params.result.runId)) {
+    return;
+  }
+
+  const job = runImagePhase(params).finally(() => {
+    activeImageJobs.delete(params.result.runId);
+  });
+  activeImageJobs.set(params.result.runId, job);
+}
+
+export async function runAgent(url: string, options: AgentRunOptions = {}): Promise<AgentResult> {
+  const context = await buildTextFirstResult(url, options);
+  if (context.result.imageJob?.requested) {
+    await runImagePhase(context);
+  }
+  return context.result;
+}
+
+export async function runAgentTextFirst(
+  url: string,
+  options: AgentRunOptions = {}
+): Promise<AgentResult> {
+  const context = await buildTextFirstResult(url, options);
+  if (context.result.imageJob?.requested) {
+    queueImagePhase(context);
+  }
+
+  return context.result;
 }

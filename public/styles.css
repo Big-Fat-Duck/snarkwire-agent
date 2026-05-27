@@ -157,6 +157,9 @@ button {
 }
 
 .status {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
   font-weight: 700;
 }
 
@@ -174,6 +177,24 @@ button {
 
 .status.error {
   color: var(--warning);
+}
+
+.status.notice {
+  color: #9a5c12;
+}
+
+.status-copy {
+  line-height: 1.35;
+}
+
+.spinner {
+  width: 1.1rem;
+  height: 1.1rem;
+  border-radius: 999px;
+  border: 3px solid rgba(15, 139, 141, 0.18);
+  border-top-color: currentColor;
+  animation: spin 0.8s linear infinite;
+  flex: 0 0 auto;
 }
 
 .results.hidden {
@@ -215,6 +236,22 @@ button {
   padding: 1rem;
 }
 
+.mini-card.pending {
+  background: linear-gradient(135deg, rgba(15, 139, 141, 0.08), rgba(255, 255, 255, 0.62));
+}
+
+.pending-row {
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+}
+
+.pending-row .spinner {
+  width: 1.35rem;
+  height: 1.35rem;
+  border-width: 3px;
+}
+
 .stack {
   display: grid;
   gap: 1rem;
@@ -227,6 +264,17 @@ ul {
 
 a {
   color: var(--accent-2);
+}
+
+button:disabled {
+  cursor: wait;
+  opacity: 0.78;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 @media (max-width: 860px) {

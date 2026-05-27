@@ -1,26 +1,13 @@
 import type { ArticlePayload, ReferenceComment } from "../types.js";
 import { fetchJson } from "./http.js";
-import { buildFallbackQueries, clipText, scoreTokenOverlap, tokenize, unique } from "./utils.js";
-
-interface RedditListing<T> {
-  data: {
-    children: Array<{ data: T }>;
-  };
-}
-
-interface RedditPostData {
-  id: string;
-  title: string;
-  subreddit: string;
-  permalink: string;
-}
-
-interface RedditCommentData {
-  body?: string;
-  score?: number;
-  replies?: RedditListing<RedditCommentData> | string;
-  permalink?: string;
-}
+import {
+  buildFallbackQueries,
+  clipText,
+  normalizeRedditQuery,
+  scoreTokenOverlap,
+  tokenize,
+  unique
+} from "./utils.js";
 
 interface PullPushResponse<T> {
   data: T[];
@@ -37,34 +24,184 @@ interface PullPushComment {
 interface PullPushSubmission {
   id?: string;
   title?: string;
+  subreddit?: string;
+  permalink?: string;
+  score?: number;
+  num_comments?: number;
 }
 
-function flattenComments(children: Array<{ data: RedditCommentData }>, bag: RedditCommentData[] = []): RedditCommentData[] {
-  for (const child of children) {
-    bag.push(child.data);
-    if (child.data.replies && typeof child.data.replies !== "string") {
-      flattenComments(child.data.replies.data.children, bag);
-    }
-  }
-  return bag;
+interface RankedPost {
+  id: string;
+  title: string;
+  subreddit: string;
+  permalink: string;
+  score: number;
+  numComments: number;
+  query: string;
+  rank: number;
+  titleOverlap: number;
+  queryOverlap: number;
 }
 
-function scoreReference(params: {
+function isUsableComment(body: string | undefined): body is string {
+  if (!body) return false;
+  if (body.startsWith("[removed]") || body.startsWith("[deleted]")) return false;
+  return body.trim().length >= 40;
+}
+
+function scorePost(params: {
   articleTokens: string[];
   queryTokens: string[];
-  comment: RedditCommentData;
-}): number {
-  const body = params.comment.body || "";
-  const bodyTokens = tokenize(body);
-  const overlap = scoreTokenOverlap(params.articleTokens, bodyTokens);
-  const queryOverlap = scoreTokenOverlap(params.queryTokens, bodyTokens);
-  const score = params.comment.score || 0;
-  const replies =
-    params.comment.replies && typeof params.comment.replies !== "string"
-      ? params.comment.replies.data.children.length
-      : 0;
+  title: string;
+  score: number;
+  numComments: number;
+}): {
+  rank: number;
+  titleOverlap: number;
+  queryOverlap: number;
+} {
+  const titleTokens = tokenize(params.title);
+  const titleOverlap = scoreTokenOverlap(params.articleTokens, titleTokens);
+  const queryOverlap = scoreTokenOverlap(params.queryTokens, titleTokens);
+  const popularity =
+    Math.log10(Math.max(params.score, 0) + 10) * 10 +
+    Math.log10(Math.max(params.numComments, 0) + 10) * 6;
 
-  return score + replies * 3 + overlap * 12 + queryOverlap * 8;
+  return {
+    rank: titleOverlap * 18 + queryOverlap * 24 + popularity,
+    titleOverlap,
+    queryOverlap
+  };
+}
+
+function scoreComment(params: {
+  queryTokens: string[];
+  body: string;
+  score: number;
+}): number {
+  const bodyTokens = tokenize(params.body);
+  const queryOverlap = scoreTokenOverlap(params.queryTokens, bodyTokens);
+  return queryOverlap * 4 + Math.log10(Math.max(params.score, 0) + 10) * 12;
+}
+
+async function searchPostsByQuery(
+  article: ArticlePayload,
+  queries: string[]
+): Promise<RankedPost[]> {
+  const articleTokens = tokenize(`${article.title} ${article.description}`);
+  const found: RankedPost[] = [];
+
+  for (const query of queries.slice(0, 6)) {
+    try {
+      const url =
+        `https://api.pullpush.io/reddit/search/submission/?q=${encodeURIComponent(query)}` +
+        `&size=10&sort=desc&sort_type=score`;
+      const response = await fetchJson<PullPushResponse<PullPushSubmission>>(url);
+
+      for (const post of response.data) {
+        if (!post.id || !post.title || !post.subreddit || !post.permalink) {
+          continue;
+        }
+
+        const metrics = scorePost({
+          articleTokens,
+          queryTokens: tokenize(query),
+          title: post.title,
+          score: post.score || 0,
+          numComments: post.num_comments || 0
+        });
+
+        found.push({
+          id: post.id,
+          title: post.title,
+          subreddit: post.subreddit,
+          permalink: post.permalink,
+          score: post.score || 0,
+          numComments: post.num_comments || 0,
+          query,
+          rank: metrics.rank,
+          titleOverlap: metrics.titleOverlap,
+          queryOverlap: metrics.queryOverlap
+        });
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  const bestById = new Map<string, RankedPost>();
+  for (const post of found) {
+    const existing = bestById.get(post.id);
+    if (!existing || post.rank > existing.rank) {
+      bestById.set(post.id, post);
+    }
+  }
+
+  return [...bestById.values()]
+    .sort((left, right) => right.rank - left.rank || right.score - left.score || right.numComments - left.numComments)
+    .slice(0, 5);
+}
+
+async function fetchTopCommentsForPosts(posts: RankedPost[]): Promise<ReferenceComment[]> {
+  const references: ReferenceComment[] = [];
+
+  for (const post of posts) {
+    try {
+      const url =
+        `https://api.pullpush.io/reddit/search/comment/?link_id=${post.id}` +
+        `&size=12&sort=desc&sort_type=score`;
+      const response = await fetchJson<PullPushResponse<PullPushComment>>(url);
+      const topComments = response.data
+        .filter((item) => isUsableComment(item.body))
+        .sort(
+          (left, right) =>
+            scoreComment({
+              queryTokens: tokenize(post.query),
+              body: right.body || "",
+              score: right.score || 0
+            }) -
+              scoreComment({
+                queryTokens: tokenize(post.query),
+                body: left.body || "",
+                score: left.score || 0
+              }) ||
+            (right.score || 0) - (left.score || 0)
+        )
+        .slice(0, 3);
+
+      for (const comment of topComments) {
+        references.push({
+          subreddit: post.subreddit,
+          postTitle: post.title,
+          body: clipText(comment.body || "", 600),
+          score: comment.score || 0,
+          replies: 0,
+          permalink: comment.permalink
+            ? `https://www.reddit.com${comment.permalink}`
+            : `https://www.reddit.com${post.permalink}`,
+          reason:
+            `Top comment pulled from a Reddit post surfaced by the search angle "${post.query}". ` +
+            `Post title overlap ${post.titleOverlap}, query overlap ${post.queryOverlap}, ` +
+            `post score ${post.score}, comments ${post.numComments}.`
+        });
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  const deduped = new Map<string, ReferenceComment>();
+  for (const reference of references) {
+    const key = `${reference.subreddit}:${reference.postTitle}:${reference.body}`;
+    const existing = deduped.get(key);
+    if (!existing || reference.score > existing.score) {
+      deduped.set(key, reference);
+    }
+  }
+
+  return [...deduped.values()]
+    .sort((left, right) => right.score - left.score || right.replies - left.replies)
+    .slice(0, 8);
 }
 
 export async function fetchRedditReferences(params: {
@@ -73,151 +210,15 @@ export async function fetchRedditReferences(params: {
   searchLimit: number;
   commentsPerPost: number;
 }): Promise<ReferenceComment[]> {
-  const articleTokens = tokenize(`${params.article.title} ${params.article.description} ${params.article.contentText}`);
-  const fallbackQueries = buildFallbackQueries(params.article.title, params.article.description);
-  const queries = unique([...params.queries, ...fallbackQueries]).slice(0, 4);
-  const results: ReferenceComment[] = [];
+  const queries = unique([
+    ...params.queries.map((item) => normalizeRedditQuery(item)).filter(Boolean),
+    ...buildFallbackQueries(params.article.title, params.article.description)
+  ]).slice(0, 8);
 
-  for (const query of queries) {
-    try {
-      const searchUrl =
-        `https://www.reddit.com/search.json?q=${encodeURIComponent(query)}` +
-        `&sort=relevance&t=year&limit=${params.searchLimit}`;
-
-      const search = await fetchJson<RedditListing<RedditPostData>>(searchUrl);
-      const posts = search.data.children.map((item) => item.data);
-
-      for (const post of posts) {
-        try {
-          const commentsUrl = `https://www.reddit.com${post.permalink}.json?limit=${params.commentsPerPost}&sort=top`;
-          const listing = await fetchJson<[unknown, RedditListing<RedditCommentData>]>(commentsUrl);
-          const comments = flattenComments(listing[1].data.children)
-            .filter((comment) => comment.body && !comment.body.startsWith("[removed]") && !comment.body.startsWith("[deleted]"))
-            .sort((left, right) => {
-              const leftScore = scoreReference({
-                articleTokens,
-                queryTokens: tokenize(query),
-                comment: left
-              });
-              const rightScore = scoreReference({
-                articleTokens,
-                queryTokens: tokenize(query),
-                comment: right
-              });
-              return rightScore - leftScore;
-            })
-            .slice(0, 3);
-
-          for (const comment of comments) {
-            const replies =
-              comment.replies && typeof comment.replies !== "string"
-                ? comment.replies.data.children.length
-                : 0;
-
-            results.push({
-              subreddit: post.subreddit,
-              postTitle: post.title,
-              body: clipText(comment.body || "", 600),
-              score: comment.score || 0,
-              replies,
-              permalink: comment.permalink
-                ? `https://www.reddit.com${comment.permalink}`
-                : `https://www.reddit.com${post.permalink}`,
-              reason: `Matched Reddit search angle: "${query}".`
-            });
-          }
-        } catch {
-          continue;
-        }
-      }
-    } catch {
-      continue;
-    }
+  const posts = await searchPostsByQuery(params.article, queries);
+  if (!posts.length) {
+    return [];
   }
 
-  const deduped = new Map<string, ReferenceComment>();
-  for (const item of results) {
-    const key = `${item.subreddit}:${item.body}`;
-    const existing = deduped.get(key);
-    if (!existing || item.score > existing.score) {
-      deduped.set(key, item);
-    }
-  }
-
-  const topResults = [...deduped.values()].sort((left, right) => right.score - left.score).slice(0, 8);
-  if (topResults.length) {
-    return topResults;
-  }
-
-  return fetchPullPushReferences(params.article, queries);
-}
-
-async function fetchPullPushReferences(article: ArticlePayload, queries: string[]): Promise<ReferenceComment[]> {
-  const articleTokens = tokenize(`${article.title} ${article.description} ${article.contentText}`);
-  const rawComments: PullPushComment[] = [];
-
-  for (const query of queries.slice(0, 4)) {
-    try {
-      const url =
-        `https://api.pullpush.io/reddit/search/comment/?q=${encodeURIComponent(query)}` +
-        `&size=8&sort=desc&sort_type=score`;
-      const response = await fetchJson<PullPushResponse<PullPushComment>>(url);
-      rawComments.push(...response.data);
-    } catch {
-      continue;
-    }
-  }
-
-  const submissionIds = unique(
-    rawComments
-      .map((comment) => comment.link_id?.replace(/^t3_/, ""))
-      .filter((value): value is string => Boolean(value))
-      .slice(0, 20)
-  );
-
-  const titleMap = new Map<string, string>();
-
-  if (submissionIds.length) {
-    try {
-      const submissions = await fetchJson<PullPushResponse<PullPushSubmission>>(
-        `https://api.pullpush.io/reddit/search/submission/?ids=${submissionIds.join(",")}`
-      );
-      for (const item of submissions.data) {
-        if (item.id && item.title) {
-          titleMap.set(item.id, item.title);
-        }
-      }
-    } catch {
-      // Ignore and fall back to generic titles.
-    }
-  }
-
-  const references = rawComments
-    .filter((comment) => comment.body && !comment.body.startsWith("[removed]") && !comment.body.startsWith("[deleted]"))
-    .map((comment) => {
-      const linkId = comment.link_id?.replace(/^t3_/, "") || "";
-      const queryTokens = tokenize(queries.join(" "));
-      const overlap = scoreTokenOverlap(articleTokens, tokenize(comment.body || ""));
-
-      return {
-        subreddit: comment.subreddit || "unknown",
-        postTitle: titleMap.get(linkId) || "Reddit thread",
-        body: clipText(comment.body || "", 600),
-        score: comment.score || 0,
-        replies: 0,
-        permalink: comment.permalink
-          ? `https://www.reddit.com${comment.permalink}`
-          : "https://www.reddit.com",
-        reason: `Matched PullPush Reddit archive with overlap ${overlap} for "${queries[0]}".`
-      } satisfies ReferenceComment;
-    })
-    .sort((left, right) => right.score - left.score);
-
-  const deduped = new Map<string, ReferenceComment>();
-  for (const item of references) {
-    const key = `${item.subreddit}:${item.body}`;
-    if (!deduped.has(key)) deduped.set(key, item);
-  }
-
-  return [...deduped.values()].slice(0, 8);
+  return fetchTopCommentsForPosts(posts);
 }

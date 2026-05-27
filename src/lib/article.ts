@@ -3,10 +3,31 @@ import path from "node:path";
 import { Readability } from "@mozilla/readability";
 import * as cheerio from "cheerio";
 import { JSDOM } from "jsdom";
-import { chromium } from "playwright";
+import { chromium, type BrowserContext } from "playwright";
+import type { RuntimeConfig } from "../config.js";
 import type { ArticlePayload, SourceImage } from "../types.js";
 import { absoluteUrl, clipText, compactWhitespace, ensureDir, extensionFromMime, unique } from "./utils.js";
-import { fetchBinary, fetchText } from "./http.js";
+import { fetchBinary, fetchText, HttpError } from "./http.js";
+
+const BROWSER_FALLBACK_STATUSES = new Set([401, 403, 412, 429]);
+const DEFAULT_VIEWPORT = { width: 1440, height: 900 };
+const BROWSER_USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+
+type BrowserChannel = "chrome" | "msedge";
+
+type BrowserInstall = {
+  channel: BrowserChannel;
+  executablePath: string;
+  userDataDir: string;
+};
+
+type RenderedArticle = {
+  html?: string;
+  status?: number;
+  usedLocalProfile: boolean;
+  localProfileUnavailableReason?: string;
+};
 
 function extractPublishedAt($: cheerio.CheerioAPI): string | undefined {
   const selectors = [
@@ -14,7 +35,7 @@ function extractPublishedAt($: cheerio.CheerioAPI): string | undefined {
     'meta[name="pubdate"]',
     'meta[name="publish-date"]',
     'meta[name="date"]',
-    'time[datetime]'
+    "time[datetime]"
   ];
 
   for (const selector of selectors) {
@@ -116,22 +137,178 @@ function parseArticle(pageUrl: string, html: string): Omit<ArticlePayload, "url"
   };
 }
 
-async function renderArticleHtml(url: string): Promise<string | undefined> {
-  const browserCandidates = [
-    process.env.PLAYWRIGHT_BROWSER_PATH,
-    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
-  ].filter((value): value is string => Boolean(value));
+function looksLikeBlockedPage(html: string): boolean {
+  const normalized = compactWhitespace(html).toLowerCase();
+  return (
+    normalized.includes('"code":40362') ||
+    normalized.includes("$_ss=window['$_ss']") ||
+    normalized.includes("precondition failed") ||
+    normalized.includes("captcha") ||
+    normalized.includes("challenge") ||
+    normalized.includes("access denied")
+  );
+}
 
-  let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+function wasBrowserBlocked(status: number | undefined, html: string | undefined): boolean {
+  return (typeof status === "number" && status >= 400) || Boolean(html && looksLikeBlockedPage(html));
+}
+
+function browserBlockedMessage(
+  url: string,
+  directStatus: number | undefined,
+  browserStatus: number | undefined,
+  usedLocalProfile: boolean,
+  localProfileUnavailableReason?: string
+): string {
+  const profileLabel = usedLocalProfile ? " using your local browser profile" : "";
+  const browserStatusText = browserStatus ? ` (browser status ${browserStatus})` : "";
+  const localProfileNote =
+    !usedLocalProfile && localProfileUnavailableReason
+      ? ` Local browser profile reuse was unavailable: ${localProfileUnavailableReason}.`
+      : "";
+  if (directStatus) {
+    return `The site returned ${directStatus} to direct fetch and also blocked Playwright browser capture${profileLabel}${browserStatusText} for ${url}.${localProfileNote}`;
+  }
+
+  return `The site blocked browser-based article capture${profileLabel}${browserStatusText} for ${url}. Try opening it in your own logged-in browser first, or use a different source URL.${localProfileNote}`;
+}
+
+function getBrowserInstalls(config: RuntimeConfig): BrowserInstall[] {
+  const preferred = config.articleBrowserChannel || config.autoReplyBrowserChannel || "msedge";
+  const ordered = unique<BrowserChannel>([preferred, "msedge", "chrome"]);
+  const localAppData = process.env.LOCALAPPDATA || "";
+
+  return ordered.map((channel) => ({
+    channel,
+    executablePath:
+      channel === "msedge"
+        ? "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"
+        : "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    userDataDir:
+      config.articleBrowserUserDataDir ||
+      path.join(localAppData, channel === "msedge" ? "Microsoft\\Edge\\User Data" : "Google\\Chrome\\User Data")
+  }));
+}
+
+async function pathExists(targetPath: string | undefined): Promise<boolean> {
+  if (!targetPath) return false;
+  try {
+    await fs.access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function hardenContext(context: BrowserContext): Promise<void> {
+  await context.addInitScript(() => {
+    Object.defineProperty(navigator, "webdriver", { get: () => undefined });
+    Object.defineProperty(navigator, "languages", { get: () => ["zh-CN", "zh", "en-US", "en"] });
+    Object.defineProperty(navigator, "platform", { get: () => "Win32" });
+  });
+}
+
+async function collectRenderedHtml(context: BrowserContext, url: string): Promise<RenderedArticle> {
+  const page = context.pages()[0] || (await context.newPage());
+  const response = await page.goto(url, {
+    waitUntil: "domcontentloaded",
+    timeout: 30_000
+  });
+  await page.waitForLoadState("networkidle", { timeout: 10_000 }).catch(() => undefined);
+  await page.waitForTimeout(1_500).catch(() => undefined);
 
   try {
-    for (const executablePath of browserCandidates) {
+    return {
+      html: await page.content(),
+      status: response?.status(),
+      usedLocalProfile: false
+    };
+  } catch {
+    return {
+      status: response?.status(),
+      usedLocalProfile: false
+    };
+  }
+}
+
+async function renderWithLocalProfile(
+  config: RuntimeConfig,
+  url: string
+): Promise<{ rendered?: RenderedArticle; unavailableReason?: string }> {
+  if (!config.articleBrowserUseLocalProfile) {
+    return { unavailableReason: "disabled by ARTICLE_BROWSER_USE_LOCAL_PROFILE=false" };
+  }
+
+  const profileName = config.articleBrowserProfileName || "Default";
+  let foundCandidate = false;
+  let hadLaunchFailure = false;
+
+  for (const install of getBrowserInstalls(config)) {
+    if (!(await pathExists(install.executablePath)) || !(await pathExists(install.userDataDir))) {
+      continue;
+    }
+
+    foundCandidate = true;
+
+    let context: BrowserContext | undefined;
+    try {
+      context = await chromium.launchPersistentContext(install.userDataDir, {
+        executablePath: install.executablePath,
+        headless: true,
+        ignoreDefaultArgs: ["--enable-automation"],
+        userAgent: BROWSER_USER_AGENT,
+        locale: "zh-CN",
+        viewport: DEFAULT_VIEWPORT,
+        extraHTTPHeaders: {
+          "accept-language": "zh-CN,zh;q=0.9,en;q=0.8"
+        },
+        args: [
+          "--disable-blink-features=AutomationControlled",
+          `--profile-directory=${profileName}`
+        ]
+      });
+      await hardenContext(context);
+      const rendered = await collectRenderedHtml(context, url);
+      return {
+        rendered: {
+          ...rendered,
+          usedLocalProfile: true
+        }
+      };
+    } catch {
+      hadLaunchFailure = true;
+      continue;
+    } finally {
+      await context?.close().catch(() => undefined);
+    }
+  }
+
+  if (!foundCandidate) {
+    return { unavailableReason: "no matching local browser profile directory was found" };
+  }
+
+  if (hadLaunchFailure) {
+    return { unavailableReason: "the local Chrome or Edge profile appears to be locked by a running browser" };
+  }
+
+  return { unavailableReason: "Playwright could not open the selected local browser profile" };
+}
+
+async function renderWithFreshBrowser(config: RuntimeConfig, url: string): Promise<RenderedArticle> {
+  const installs = getBrowserInstalls(config);
+  let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+  let context: BrowserContext | undefined;
+
+  try {
+    for (const install of installs) {
       try {
-        await fs.access(executablePath);
+        if (!(await pathExists(install.executablePath))) {
+          continue;
+        }
+
         browser = await chromium.launch({
           headless: true,
-          executablePath
+          executablePath: install.executablePath
         });
         break;
       } catch {
@@ -140,34 +317,89 @@ async function renderArticleHtml(url: string): Promise<string | undefined> {
     }
 
     browser ||= await chromium.launch({ headless: true });
-
-    const page = await browser.newPage();
-    await page.goto(url, {
-      waitUntil: "domcontentloaded",
-      timeout: 30_000
+    context = await browser.newContext({
+      userAgent: BROWSER_USER_AGENT,
+      locale: "zh-CN",
+      viewport: DEFAULT_VIEWPORT,
+      extraHTTPHeaders: {
+        "accept-language": "zh-CN,zh;q=0.9,en;q=0.8"
+      }
     });
-    await page.waitForLoadState("networkidle", { timeout: 10_000 }).catch(() => undefined);
-    return await page.content();
+    await hardenContext(context);
+    return await collectRenderedHtml(context, url);
   } catch {
-    return undefined;
+    return { usedLocalProfile: false };
   } finally {
+    await context?.close().catch(() => undefined);
     await browser?.close().catch(() => undefined);
   }
 }
 
+async function renderArticleHtml(config: RuntimeConfig, url: string): Promise<RenderedArticle> {
+  const localProfileResult = await renderWithLocalProfile(config, url);
+  if (localProfileResult.rendered) {
+    return localProfileResult.rendered;
+  }
+
+  const fresh = await renderWithFreshBrowser(config, url);
+  return {
+    ...fresh,
+    localProfileUnavailableReason: localProfileResult.unavailableReason
+  };
+}
+
 export async function fetchArticlePayload(params: {
+  config: RuntimeConfig;
   url: string;
   runDir: string;
   runId: string;
   imageLimit: number;
 }): Promise<ArticlePayload> {
-  const html = await fetchText(params.url);
+  let html: string | undefined;
+
+  try {
+    html = await fetchText(params.url);
+  } catch (error) {
+    if (error instanceof HttpError && BROWSER_FALLBACK_STATUSES.has(error.status)) {
+      const rendered = await renderArticleHtml(params.config, params.url);
+      if (!rendered.html) {
+        throw error;
+      }
+      if (wasBrowserBlocked(rendered.status, rendered.html)) {
+        throw new Error(
+          browserBlockedMessage(
+            params.url,
+            error.status,
+            rendered.status,
+            rendered.usedLocalProfile,
+            rendered.localProfileUnavailableReason
+          )
+        );
+      }
+      html = rendered.html;
+    } else {
+      throw error;
+    }
+  }
+
   let parsed = parseArticle(params.url, html);
 
   if (parsed.contentText.length < 300 || parsed.title === "Untitled article") {
-    const renderedHtml = await renderArticleHtml(params.url);
-    if (renderedHtml) {
-      const renderedParsed = parseArticle(params.url, renderedHtml);
+    const rendered = await renderArticleHtml(params.config, params.url);
+    if (rendered.html) {
+      if (wasBrowserBlocked(rendered.status, rendered.html)) {
+        throw new Error(
+          browserBlockedMessage(
+            params.url,
+            undefined,
+            rendered.status,
+            rendered.usedLocalProfile,
+            rendered.localProfileUnavailableReason
+          )
+        );
+      }
+
+      const renderedParsed = parseArticle(params.url, rendered.html);
       if (renderedParsed.contentText.length > parsed.contentText.length) {
         parsed = renderedParsed;
       }

@@ -112,9 +112,27 @@ export function buildFallbackQueries(title: string, summary: string): string[] {
   const chunks = [
     tokens.slice(0, 4).join(" "),
     tokens.slice(2, 6).join(" "),
-    tokens.slice(0, 3).join(" news reddit")
+    `${tokens.slice(0, 3).join(" ")} news reddit`
   ];
   return unique(chunks.filter(Boolean));
+}
+
+export function normalizeRedditQuery(value: string): string {
+  const trimmed = compactWhitespace(value);
+  if (!trimmed) return "";
+
+  const quoted = trimmed.match(/[“"]([^”"]+)[”"]/);
+  if (quoted?.[1]) {
+    return compactWhitespace(quoted[1]);
+  }
+
+  const slashSplit = trimmed.split(/\s+\/\s+/)[0] || trimmed;
+  return compactWhitespace(
+    slashSplit
+      .replace(/^search\s+/i, "")
+      .replace(/^搜索\s*/u, "")
+      .replace(/[“”"]/g, "")
+  );
 }
 
 export async function writeJson(filePath: string, data: unknown): Promise<void> {

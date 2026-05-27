@@ -69,6 +69,14 @@ export interface GeneratedImageAsset {
   error?: string;
 }
 
+export interface ImageJobStatus {
+  requested: boolean;
+  state: "pending" | "ready" | "error" | "skipped";
+  message: string;
+  startedAt?: string;
+  completedAt?: string;
+}
+
 export interface ReplyAttempt {
   attempted: boolean;
   submitRequested: boolean;
@@ -94,6 +102,7 @@ export interface AgentResult {
   comments: GeneratedComment[];
   imagePlan?: GeneratedImagePlan;
   generatedImage?: GeneratedImageAsset;
+  imageJob?: ImageJobStatus;
   replyAttempt?: ReplyAttempt;
 }
 

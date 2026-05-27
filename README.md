@@ -17,7 +17,8 @@ The project is built for the "news comment Agent" task: given a news URL, it und
 
 - Node.js 24
 - TypeScript
-- OpenAI-compatible API via `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL`
+- OpenAI-compatible text API via `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL`
+- OpenAI-compatible image API via `OPENAI_IMAGE_API_KEY`, `OPENAI_IMAGE_BASE_URL`, `OPENAI_IMAGE_MODEL`
 - Playwright for optional direct reply automation
 - Express for a local dashboard
 
@@ -26,6 +27,7 @@ The project is built for the "news comment Agent" task: given a news URL, it und
 1. Multimodal article understanding
    - extracts title, summary, full article text, and top images
    - falls back to a real browser render when static HTML is too thin
+   - retries blocked pages with your local logged-in browser profile when available
    - sends both text and images into the model
    - returns summary, humor hooks, core claims, and controversy angles
 2. Reddit pattern mining
@@ -40,7 +42,7 @@ The project is built for the "news comment Agent" task: given a news URL, it und
    - keeps style inspiration separate from direct copying
 4. Bonus image support
    - generates an image concept for the best comment
-   - attempts to render an image with `OPENAI_IMAGE_MODEL`
+   - can call a separate image endpoint with its own API key and base URL
 5. Bonus direct reply
    - launches Playwright
    - looks for comment entry points and reply fields
@@ -62,10 +64,26 @@ copy .env.example .env
 
 3. Fill in your own values:
 
-- `OPENAI_API_KEY`
-- `OPENAI_BASE_URL`
-- `OPENAI_MODEL`
-- optional: `OPENAI_IMAGE_MODEL`
+- text generation:
+  - `OPENAI_API_KEY`
+  - `OPENAI_BASE_URL`
+  - `OPENAI_MODEL`
+- image generation:
+  - `OPENAI_IMAGE_API_KEY`
+  - `OPENAI_IMAGE_BASE_URL`
+  - `OPENAI_IMAGE_MODEL`
+  - `IMAGE_REQUEST_TIMEOUT_MS` optional, defaults to `90000`
+- browser-based article fallback:
+  - `ARTICLE_BROWSER_USE_LOCAL_PROFILE` optional, defaults to `true`
+  - `ARTICLE_BROWSER_CHANNEL` optional, usually `msedge` or `chrome`
+  - `ARTICLE_BROWSER_PROFILE_NAME` optional, defaults to `Default`
+  - `ARTICLE_BROWSER_USER_DATA_DIR` optional, override the detected browser user-data folder
+
+If a site returns `401`, `403`, `412`, or `429`, the agent first tries to render the page with Playwright using your local browser profile. This can reuse logged-in sessions, but Chrome or Edge may need to be closed first if the profile is locked by a running browser.
+
+If `OPENAI_IMAGE_API_KEY` or `OPENAI_IMAGE_BASE_URL` is omitted, image generation falls back to the text API settings.
+
+If the image endpoint is slower or less compatible than the text endpoint, the agent now returns a clear image error instead of waiting indefinitely. Text comment generation still completes.
 
 No real key is stored in the repository. `.env` is ignored by git.
 
